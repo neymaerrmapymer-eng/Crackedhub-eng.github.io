@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Local Token Extractor — Client-side</title>
+<style>
+  :root{--bg:#071427;--card:#0d2633;--muted:#9fb0c0;--txt:#e6f3fb;--danger:#ff6b6b}
+  body{background:linear-gradient(180deg,#04121b 0%, #071427 100%);color:var(--txt);font-family:Inter,system-ui,Arial;margin:0;padding:28px}
+  .wrap{max-width:980px;margin:0 auto}
+  h1{margin:0 0 6px;font-size:22px}
+  .card{background:var(--card);padding:16px;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.6)}
+  textarea{width:100%;min-height:180px;background:#03151d;border:1px solid #11323f;color:var(--txt);padding:12px;border-radius:8px;resize:vertical;font-family:monospace}
+  .row{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;align-items:center}
+  button{background:linear-gradient(180deg,#15506a,#0b3a4a);border:0;padding:10px 14px;border-radius:8px;color:var(--txt);cursor:pointer;font-weight:700}
+  button.secondary{background:transparent;border:1px solid #18424f;color:var(--muted);font-weight:700}
+  .output{margin-top:12px;padding:12px;background:#021821;border-radius:10px;white-space:pre-wrap;font-family:monospace}
+  .muted{color:var(--muted);font-size:13px;margin-top:8px}
+  .controls{display:flex;gap:8px;align-items:center}
+  .chip{padding:6px 10px;background:#082f3b;border-radius:999px;color:var(--muted);font-size:13px}
+  .token{padding:8px;border-radius:8px;background:#042a34;margin-bottom:8px;display:flex;gap:8px;align-items:center;justify-content:space-between}
+  .tokleft{max-width:76%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:monospace}
+  .tokright{display:flex;gap:6px}
+  .small{font-size:13px;color:var(--muted)}
+  .danger{color:var(--danger);font-weight:700}
+  .modal{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.6);z-index:40}
+  .modal .box{background:#071827;padding:18px;border-radius:12px;max-width:820px;width:92%;max-height:80vh;overflow:auto}
+  .hist-item{padding:8px;border-bottom:1px dashed #133045;font-family:monospace;font-size:13px}
+  label.inline{display:inline-flex;gap:8px;align-items:center}
+  input[type="checkbox"]{width:16px;height:16px}
+  .footer{margin-top:12px;color:var(--muted);font-size:13px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Local Token Extractor — client-side</h1>
+  <div class="card">
+    <div class="muted">Paste logs or your account-switcher/mod output below. This page runs <strong>entirely locally</strong>. <span class="danger">Do NOT</span> paste other people's secrets without permission.</div>
+
+    <textarea id="input" placeholder="Paste text here (e.g. logs that contain tokens)"></textarea>
+
+    <div class="row">
+      <div class="controls">
+        <button id="extractBtn">Extract</button>
+        <button id="copyAllBtn" class="secondary">Copy All</button>
+        <button id="clearBtn" class="secondary">Clear</button>
+      </div>
+
+      <div style="margin-left:auto;display:flex;gap:8px;align-items:center">
+        <label class="inline small"><input type="checkbox" id="maskToggle" checked /> Mask tokens in UI</label>
+        <label class="inline small"><input type="checkbox" id="storeFullToggle" /> Store full tokens (dangerous)</label>
+      </div>
+    </div>
+
+    <div class="muted" style="margin-top:8px">
+      <span class="chip">Regex: JWT-like + long base64</span>
+      <span style="margin-left:8px">History code for DATA button: <strong>#52152515</strong></span>
+    </div>
+
+    <div id="results" class="output" aria-live="polite"></div>
+
+    <div class="row" style="margin-top:10px">
+      <button id="dataBtn" class="secondary">DATA</button>
+      <div class="small" style="margin-left:8px">View saved extractions (stored locally). Protected by code.</div>
+    </div>
+
+    <div class="hint" style="margin-top:12px;padding:10px;background:#0b1a1f;border-radius:8px;color:var(--muted)">
+      <strong>How it works:</strong> Click <em>Extract</em> after pasting text. Detected tokens will be listed below. Use Copy on each token or Copy All. The app saves a history in your browser's localStorage (masked by default). Toggle "Store full tokens" only if you understand the risk.
+    </div>
+  </div>
+
+  <div class="footer">Made local-only. Keep it safe.</div>
+</div>
+
+<!-- Modal container -->
+<div id="modalRoot" style="display:none"></div>
+
+<script>
+/*
+  Token Extractor — client-side only
+  - Detects JWT-like tokens: header.payload.signature (base64url)
+  - Also detects long base64-like sequences (>=80 chars of [A-Za-z0-9-_])
+  - Saves history to localStorage under key 'tx_history_v1'
+  - By default saves masked tokens. Optional "store full tokens" checkbox to save raw tokens if the user explicitly enables it (shows warning).
+*/
+
+const inputEl = document.getElementById('input');
+const extractBtn = document.getElementById('extractBtn');
+const clearBtn = document.getElementById('clearBtn');
+const copyAllBtn = document.getElementById('copyAllBtn');
+const resultsEl = document.getElementById('results');
+const dataBtn = document.getElementById('dataBtn');
+const maskToggle = document.getElementById('maskToggle');
+const storeFullToggle = document.getElementById('storeFullToggle');
+const modalRoot = document.getElementById('modalRoot');
+
+const STORAGE_KEY = 'tx_history_v1';
+
+// Regexes
+const jwtRegex = /[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+\.[A-Za-z0-9-_]+/g;
+// long base64-like token (no dots) — require length >= 60 to reduce false positives
+const longBase64Regex = /([A-Za-z0-9-_]{60,})/g;
+
+function maskToken(tok) {
+  // mask middle portion leaving first 6 and last 6 if possible
+  if (tok.length <= 20) return tok.slice(0,2) + '...' + tok.slice(-2);
+  const first = tok.slice(0,6);
+  const last = tok.slice(-6);
+  return first + '...' + last;
+}
+
+function extractTokens(text) {
+  const found = new Set();
+  let m;
+  while ((m = jwtRegex.exec(text)) !== null) {
+    found.add(m[0]);
+  }
+  // also detect long base64-like sequences that are not JWTs
+  while ((m = longBase64Regex.exec(text)) !== null) {
+    const candidate = m[0];
+    // skip if already matched as part of a JWT (or if includes a dot)
+    if (!candidate.includes('.') ) found.add(candidate);
+  }
+  return Array.from(found);
+}
+
+function renderTokens(tokens) {
+  resultsEl.innerHTML = '';
+  if (!tokens.length) {
+    resultsEl.textContent = 'No tokens found.';
+    return;
+  }
+  tokens.forEach((t, idx) => {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'token';
+    const left = document.createElement('div');
+    left.className = 'tokleft';
+    const show = maskToggle.checked ? maskToken(t) : t;
+    left.textContent = show;
+    left.title = show === t ? 'Full token visible' : 'Masked token (toggle mask to view full)';
+    const right = document.createElement('div');
+    right.className = 'tokright';
+
+    const copyBtn = document.createElement('button');
+    copyBtn.textContent = 'Copy';
+    copyBtn.onclick = () => {
+      navigator.clipboard.writeText(t).then(()=> {
+        copyBtn.textContent = 'Copied!';
+        setTimeout(()=> copyBtn.textContent = 'Copy',900);
+      }).catch(()=> alert('Unable to copy — use manual copy'));
+    };
+
+    const reveal = document.createElement('button');
+    reveal.textContent = maskToggle.checked ? 'Reveal' : 'Hide';
+    reveal.onclick = () => {
+      maskToggle.checked = !maskToggle.checked;
+      // re-render whole list to reflect toggle
+      renderTokens(tokens);
+    };
+
+    right.appendChild(copyBtn);
+    right.appendChild(reveal);
+
+    wrapper.appendChild(left);
+    wrapper.appendChild(right);
+    resultsEl.appendChild(wrapper);
+  });
+}
+
+function saveHistory(originalText, tokens) {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    const ts = new Date().toISOString();
+    const storeFull = storeFullToggle.checked;
+    const entries = tokens.map(t => ({
+      timestamp: ts,
+      token: storeFull ? t : maskToken(t),
+      rawSnippet: maskSnippet(originalText),
+      storedFull: !!storeFull
+    }));
+    const newArr = arr.concat(entries).slice(-500); // keep last 500 entries max
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(newArr));
+  } catch(e) {
+    console.error('saveHistory error',e);
+  }
+}
+
+function maskSnippet(s) {
+  // keep first 120 chars then mask remainder for snippet safety
+  return s.length > 200 ? s.slice(0,120) + ' ... ' + s.slice(-60) : s;
+}
+
+extractBtn.addEventListener('click', ()=> {
+  const txt = inputEl.value || '';
+  const tokens = extractTokens(txt);
+  renderTokens(tokens);
+  if (tokens.length) {
+    // Save history (masked by default). If user enabled storeFullToggle, we still warn and save full.
+    if (storeFullToggle.checked) {
+      if (!confirm('⚠️ You enabled "Store full tokens". This WILL store full token strings locally in your browser storage. Proceed?')) {
+        storeFullToggle.checked = false;
+      }
+    }
+    saveHistory(txt, tokens);
+  }
+});
+
+clearBtn.addEventListener('click', ()=> {
+  inputEl.value = '';
+  resultsEl.innerHTML = '';
+  resultsEl.textContent = 'Cleared.';
+});
+
+copyAllBtn.addEventListener('click', async ()=> {
+  // copy all tokens' full values (not masked) from the last extraction
+  const tokens = Array.from(resultsEl.querySelectorAll('.token .tokleft')).map(el => el.title === 'Full token visible' ? el.textContent : null);
+  // Better: re-extract from input
+  const tokens2 = extractTokens(inputEl.value || '');
+  if (!tokens2.length) {
+    alert('No tokens found to copy.');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(tokens2.join('\n'));
+    copyAllBtn.textContent = 'Copied!';
+    setTimeout(()=> copyAllBtn.textContent = 'Copy All',900);
+  } catch(e) {
+    alert('Unable to copy programmatically. Select and copy manually.');
+  }
+});
+
+// DATA modal with code prompt
+dataBtn.addEventListener('click', ()=> {
+  const code = prompt('Enter code to view saved extraction history:');
+  if (code === null) return;
+  if (code.trim() !== '#52152515') {
+    alert('Incorrect code.');
+    return;
+  }
+  showHistoryModal();
+});
+
+function showHistoryModal() {
+  const raw = localStorage.getItem(STORAGE_KEY);
+  const arr = raw ? JSON.parse(raw) : [];
+  modalRoot.style.display = 'block';
+  modalRoot.innerHTML = `
+    <div class="modal" id="histModal">
+      <div class="box">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <div><strong>Saved extraction history</strong> <span class="small" style="margin-left:8px">(${arr.length} entries)</span></div>
+          <div><button id="closeHistBtn">Close</button> <button id="clearHistBtn" class="secondary">Clear History</button></div>
+        </div>
+        <div id="histList" style="max-height:60vh;overflow:auto;border-radius:8px;padding:6px;background:#01161b"></div>
+      </div>
+    </div>
+  `;
+  const histList = document.getElementById('histList');
+  if (!arr.length) histList.innerHTML = '<div class="small">No saved history.</div>';
+  else {
+    // show newest first
+    const rev = arr.slice().reverse();
+    rev.forEach((it, i) => {
+      const d = document.createElement('div');
+      d.className = 'hist-item';
+      const when = new Date(it.timestamp).toLocaleString();
+      d.innerHTML = `<div style="display:flex;justify-content:space-between;gap:8px"><div class="small">${when}</div>
+        <div style="display:flex;gap:8px">
+          <button data-idx="${arr.length-1-i}" class="copyHistBtn">Copy token</button>
+        </div></div>
+        <div style="margin-top:6px"><strong>Token:</strong> <span style="font-family:monospace">${escapeHtml(it.token)}</span></div>
+        <div style="margin-top:6px" class="small"><strong>Snippet:</strong> ${escapeHtml(it.rawSnippet)}</div>
+        <div style="margin-top:6px" class="small">Stored full: ${it.storedFull ? 'yes' : 'no'}</div>`;
+      histList.appendChild(d);
+    });
+    // attach copy handlers
+    histList.querySelectorAll('.copyHistBtn').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        const idx = Number(e.target.getAttribute('data-idx'));
+        const all = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]');
+        const item = all[idx];
+        if (!item) return alert('Item not found');
+        const tokenText = item.storedFull ? item.token : (confirm('This token is stored masked. Show masked token in clipboard?') ? item.token : null);
+        if (!tokenText) return;
+        navigator.clipboard.writeText(tokenText).then(()=> {
+          e.target.textContent = 'Copied!';
+          setTimeout(()=> e.target.textContent = 'Copy token',900);
+        }).catch(()=> alert('Unable to copy'));
+      });
+    });
+  }
+
+  document.getElementById('closeHistBtn').addEventListener('click', ()=> {
+    modalRoot.style.display = 'none';
+    modalRoot.innerHTML = '';
+  });
+  document.getElementById('clearHistBtn').addEventListener('click', ()=> {
+    if (!confirm('Clear ALL saved history from your browser? This cannot be undone.')) return;
+    localStorage.removeItem(STORAGE_KEY);
+    histList.innerHTML = '<div class="small">History cleared.</div>';
+  });
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>\"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+
+// initial readout
+resultsEl.textContent = 'Ready. Paste logs and click Extract.';
+
+</script>
+</body>
+</html>
